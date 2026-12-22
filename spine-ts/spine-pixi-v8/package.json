@@ -1,6 +1,6 @@
 {
   "name": "@esotericsoftware/spine-pixi-v8",
-  "version": "4.2.95",
+  "version": "4.2.121",
   "description": "The official Spine Runtimes for PixiJS v8.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -31,9 +31,9 @@
   },
   "homepage": "https://github.com/esotericsoftware/spine-runtimes#readme",
   "dependencies": {
-    "@esotericsoftware/spine-core": "4.2.95"
+    "@esotericsoftware/spine-canvas": "4.2.121"
   },
   "peerDependencies": {
-    "pixi.js": "^8.12.0"
+    "pixi.js": "^8.16.0"
   }
 }

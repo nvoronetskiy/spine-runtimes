@@ -92,6 +92,9 @@ export interface SpineFromOptions {
 
 	/** The bounds provider to use. If undefined the bounds will be dynamic, calculated when requested and based on the current frame. */
 	boundsProvider?: SpineBoundsProvider,
+
+	/** The ticker to use when {@link autoUpdate} is `true`. Defaults to {@link Ticker.shared}. */
+	ticker?: Ticker,
 };
 
 const vectorAux = new Vector2();
@@ -244,6 +247,9 @@ export interface SpineOptions extends ContainerOptions {
 
 	/**  See {@link SpineFromOptions.boundsProvider}. */
 	boundsProvider?: SpineBoundsProvider,
+
+	/** See {@link SpineFromOptions.ticker}. */
+	ticker?: Ticker,
 }
 
 /**
@@ -311,7 +317,7 @@ export class Spine extends ViewContainer {
 	private darkTint = false;
 	private _debug?: ISpineDebugRenderer | undefined = undefined;
 
-	readonly _slotsObject: Record<string, { slot: Slot, container: Container, followAttachmentTimeline: boolean } | null> = Object.create(null);
+	readonly _slotsObject: Record<string, { slot: Slot, container: Container, followAttachmentTimeline: boolean, followSlotColor: boolean } | null> = Object.create(null);
 	private clippingSlotToPixiMasks: Record<string, SlotsToClipping> = Object.create(null);
 
 	private getSlotFromRef (slotRef: number | string | Slot): Slot {
@@ -352,19 +358,37 @@ export class Spine extends ViewContainer {
 	}
 
 	private _autoUpdate = false;
+	private _ticker: Ticker = Ticker.shared;
 
 	public get autoUpdate (): boolean {
 		return this._autoUpdate;
 	}
-	/** When `true`, the Spine AnimationState and the Skeleton will be automatically updated using the {@link Ticker.shared} instance. */
+	/** When `true`, the Spine AnimationState and the Skeleton will be automatically updated using the {@link ticker}. */
 	public set autoUpdate (value: boolean) {
 		if (value && !this._autoUpdate) {
-			Ticker.shared.add(this.internalUpdate, this);
+			this._ticker.add(this.internalUpdate, this);
 		} else if (!value && this._autoUpdate) {
-			Ticker.shared.remove(this.internalUpdate, this);
+			this._ticker.remove(this.internalUpdate, this);
 		}
 
 		this._autoUpdate = value;
+	}
+
+	/** The ticker to use when {@link autoUpdate} is `true`. Defaults to {@link Ticker.shared}. */
+	public get ticker (): Ticker {
+		return this._ticker;
+	}
+	/** Sets the ticker to use when {@link autoUpdate} is `true`. If `autoUpdate` is already `true`, the update callback will be moved from the old ticker to the new one. */
+	public set ticker (value: Ticker) {
+		value = value ?? Ticker.shared;
+		if (this._ticker === value) return;
+
+		if (this._autoUpdate) {
+			this._ticker.remove(this.internalUpdate, this);
+			value.add(this.internalUpdate, this);
+		}
+
+		this._ticker = value;
 	}
 
 	private _boundsProvider?: SpineBoundsProvider;
@@ -396,6 +420,7 @@ export class Spine extends ViewContainer {
 
 		this.skeleton = new Skeleton(skeletonData);
 		this.state = new AnimationState(new AnimationStateData(skeletonData));
+		if (options?.ticker) this._ticker = options.ticker;
 		this.autoUpdate = options?.autoUpdate ?? true;
 
 		// dark tint can be enabled by options, otherwise is enable if at least one slot has tint black
@@ -418,9 +443,7 @@ export class Spine extends ViewContainer {
 	}
 
 	protected internalUpdate (_deltaFrame: any, deltaSeconds?: number): void {
-		// Because reasons, pixi uses deltaFrames at 60fps.
-		// We ignore the default deltaFrames and use the deltaSeconds from pixi ticker.
-		this._updateAndApplyState(deltaSeconds ?? Ticker.shared.deltaMS / 1000);
+		this._updateAndApplyState(deltaSeconds ?? this._ticker.deltaMS / 1000);
 	}
 
 	override get bounds () {
@@ -541,6 +564,8 @@ export class Spine extends ViewContainer {
 
 		for (let i = 0; i < currentDrawOrder.length; i++) {
 			const slot = currentDrawOrder[i];
+			if (!slot.bone.active) continue;
+
 			const attachment = slot.getAttachment();
 
 			if (attachment) {
@@ -628,6 +653,12 @@ export class Spine extends ViewContainer {
 			this.updateAndSetPixiMask(slot, i === currentDrawOrder.length - 1);
 
 			const attachment = slot.getAttachment();
+
+			if (!slot.bone.active) {
+				this.markSlotAttachmentSkipped(slot, attachment);
+				clipper.clipEndWithSlot(slot);
+				continue;
+			}
 
 			if (attachment) {
 				if (attachment instanceof MeshAttachment || attachment instanceof RegionAttachment) {
@@ -785,35 +816,47 @@ export class Spine extends ViewContainer {
 		}
 	}
 
-	private updateSlotObject (slotAttachment: { slot: Slot, container: Container, followAttachmentTimeline: boolean }) {
+	private updateSlotObject (slotAttachment: { slot: Slot, container: Container, followAttachmentTimeline: boolean, followSlotColor: boolean }) {
 		const { slot, container } = slotAttachment;
 
 		const followAttachmentValue = slotAttachment.followAttachmentTimeline ? Boolean(slot.attachment) : true;
-		container.visible = this.skeleton.drawOrder.includes(slot) && followAttachmentValue;
+		const slotAlpha = this.skeleton.color.a * slot.color.a;
+
+		container.visible = this.skeleton.drawOrder.includes(slot) && followAttachmentValue
+			&& this.alpha > 0 && slotAlpha > 0;
 
 		if (container.visible) {
-			let bone: Bone | null = slot.bone;
+			let bone = slot.bone;
 
-			container.position.set(bone.worldX, bone.worldY);
-			container.angle = bone.getWorldRotationX();
+			const matrix = container.localTransform;
+			matrix.a = bone.a;
+			matrix.b = bone.c;
+			matrix.c = -bone.b;
+			matrix.d = -bone.d;
+			matrix.tx = bone.worldX;
+			matrix.ty = bone.worldY;
+			container.setFromMatrix(matrix);
 
-			let cumulativeScaleX = 1;
-			let cumulativeScaleY = 1;
-			while (bone) {
-				cumulativeScaleX *= bone.scaleX;
-				cumulativeScaleY *= bone.scaleY;
-				bone = bone.parent;
-			};
+			container.alpha = slotAlpha;
 
-			if (cumulativeScaleX < 0) container.angle -= 180;
-
-			container.scale.set(
-				slot.bone.getWorldScaleX() * Math.sign(cumulativeScaleX),
-				slot.bone.getWorldScaleY() * Math.sign(cumulativeScaleY),
-			);
-
-			container.alpha = this.skeleton.color.a * slot.color.a;
+			if (slotAttachment.followSlotColor) {
+				container.tint =
+					((255 * this.skeleton.color.r * slot.color.r) << 16) |
+					((255 * this.skeleton.color.g * slot.color.g) << 8) |
+					(255 * this.skeleton.color.b * slot.color.b);
+			}
 		}
+	}
+
+	private markSlotAttachmentSkipped (slot: Slot, attachment: Attachment | null) {
+		if (!(attachment instanceof RegionAttachment || attachment instanceof MeshAttachment)) return;
+
+		const cacheData = this.attachmentCacheData[slot.data.index][attachment.name];
+		if (!cacheData) return;
+
+		if (!cacheData.skipRender) this.spineAttachmentsDirty = true;
+		cacheData.skipRender = true;
+		cacheData.clipped = false;
 	}
 
 	/** @internal */
@@ -823,6 +866,7 @@ export class Spine extends ViewContainer {
 
 	private initCachedData (slot: Slot, attachment: RegionAttachment | MeshAttachment): AttachmentCacheData {
 		let vertices: Float32Array;
+		const texture = attachment.region?.texture.texture;
 
 		if (attachment instanceof RegionAttachment) {
 			vertices = new Float32Array(8);
@@ -836,8 +880,8 @@ export class Spine extends ViewContainer {
 				color: new Color(1, 1, 1, 1),
 				darkColor: new Color(0, 0, 0, 0),
 				darkTint: this.darkTint,
-				skipRender: false,
-				texture: attachment.region?.texture.texture,
+				skipRender: !texture,
+				texture: texture ?? Texture.EMPTY,
 			};
 		}
 		else {
@@ -852,8 +896,8 @@ export class Spine extends ViewContainer {
 				color: new Color(1, 1, 1, 1),
 				darkColor: new Color(0, 0, 0, 0),
 				darkTint: this.darkTint,
-				skipRender: false,
-				texture: attachment.region?.texture.texture,
+				skipRender: !texture,
+				texture: texture ?? Texture.EMPTY,
 			};
 		}
 
@@ -887,8 +931,9 @@ export class Spine extends ViewContainer {
 	 * @param slotRef - The slot id or  slot to attach to
 	 * @param options - Optional settings for the attachment.
 	 * @param options.followAttachmentTimeline - If true, the attachment will follow the slot's attachment timeline.
+	 * @param options.followSlotColor - If true, the container tint will follow the skeleton and slot colors.
 	 */
-	public addSlotObject (slot: number | string | Slot, container: Container, options?: { followAttachmentTimeline?: boolean }) {
+	public addSlotObject (slot: number | string | Slot, container: Container, options?: { followAttachmentTimeline?: boolean, followSlotColor?: boolean }) {
 		slot = this.getSlotFromRef(slot);
 
 		// need to check in on the container too...
@@ -908,6 +953,7 @@ export class Spine extends ViewContainer {
 			container,
 			slot,
 			followAttachmentTimeline: options?.followAttachmentTimeline || false,
+			followSlotColor: options?.followSlotColor || false,
 		};
 		this._slotsObject[slot.data.name] = slotObject;
 
@@ -1003,6 +1049,7 @@ export class Spine extends ViewContainer {
 
 			for (let i = 0; i < drawOrder.length; i++) {
 				const slot = drawOrder[i];
+				if (!slot.bone.active) continue;
 
 				const attachment = slot.getAttachment();
 
@@ -1036,7 +1083,8 @@ export class Spine extends ViewContainer {
 	public override destroy (options: DestroyOptions = false) {
 		super.destroy(options);
 
-		Ticker.shared.remove(this.internalUpdate, this);
+		this._ticker.remove(this.internalUpdate, this);
+		(this._ticker as any) = null;
 		this.state.clearListeners();
 		this.debug = undefined;
 		this.skeleton = null as any;
@@ -1081,7 +1129,7 @@ export class Spine extends ViewContainer {
 	 * @param options - Options to configure the Spine game object. See {@link SpineFromOptions}
 	 * @returns {Spine} The Spine game object instantiated
 	 */
-	static from ({ skeleton, atlas, scale = 1, darkTint, autoUpdate = true, boundsProvider }: SpineFromOptions) {
+	static from ({ skeleton, atlas, scale = 1, darkTint, autoUpdate = true, boundsProvider, ticker }: SpineFromOptions) {
 		const cacheKey = `${skeleton}-${atlas}-${scale}`;
 
 		if (Cache.has(cacheKey)) {
@@ -1090,6 +1138,7 @@ export class Spine extends ViewContainer {
 				darkTint,
 				autoUpdate,
 				boundsProvider,
+				ticker,
 			});
 		}
 
@@ -1111,6 +1160,7 @@ export class Spine extends ViewContainer {
 			darkTint,
 			autoUpdate,
 			boundsProvider,
+			ticker,
 		});
 	}
 }

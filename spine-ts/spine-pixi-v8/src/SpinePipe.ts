@@ -27,14 +27,16 @@
  * THE SPINE RUNTIMES, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *****************************************************************************/
 
-import { MeshAttachment, RegionAttachment } from '@esotericsoftware/spine-core';
+import { SkeletonRenderer as CanvasSkeletonRenderer, MeshAttachment, RegionAttachment } from '@esotericsoftware/spine-canvas';
 import {
 	type BLEND_MODES,
+	CanvasRenderer,
 	type Container, ExtensionType,
 	extensions,
 	type InstructionSet,
 	type Renderer,
 	type RenderPipe,
+	RendererType,
 } from 'pixi.js';
 import { BatchableSpineSlot } from './BatchableSpineSlot.js';
 import type { Spine } from './Spine.js';
@@ -46,7 +48,7 @@ const spineBlendModeMap: Record<number, BLEND_MODES> = {
 	3: 'screen'
 };
 
-type GpuSpineDataElement = { slotBatches: Record<string, BatchableSpineSlot> };
+type GpuSpineDataElement = { slotBatches: Record<string, BatchableSpineSlot | undefined> };
 
 // eslint-disable-next-line max-len
 export class SpinePipe implements RenderPipe<Spine> {
@@ -61,6 +63,7 @@ export class SpinePipe implements RenderPipe<Spine> {
 	} as const;
 
 	renderer: Renderer;
+	private canvasSkeletonRenderer!: CanvasSkeletonRenderer;
 
 	private gpuSpineData: Record<string, GpuSpineDataElement> = {};
 	private readonly _destroyRenderableBound = this.destroyRenderable.bind(this) as (renderable: Container) => void;
@@ -70,6 +73,10 @@ export class SpinePipe implements RenderPipe<Spine> {
 	}
 
 	validateRenderable (spine: Spine): boolean {
+		if (this.renderer.type === RendererType.CANVAS) {
+			return true;
+		}
+
 		spine._validateAndTransformAttachments();
 
 		// if spine attachments have changed or destroyed, we need to rebuild the batch!
@@ -83,8 +90,12 @@ export class SpinePipe implements RenderPipe<Spine> {
 			const drawOrder = spine.skeleton.drawOrder;
 			const gpuSpine = this.gpuSpineData[spine.uid];
 
+			if (!gpuSpine) return false;
+
 			for (let i = 0, n = drawOrder.length; i < n; i++) {
 				const slot = drawOrder[i];
+				if (!slot.bone.active) continue;
+
 				const attachment = slot.getAttachment();
 
 				if (attachment instanceof RegionAttachment || attachment instanceof MeshAttachment) {
@@ -93,8 +104,8 @@ export class SpinePipe implements RenderPipe<Spine> {
 
 					const texture = cacheData.texture;
 
-					if (texture !== batchableSpineSlot.texture) {
-						if (!batchableSpineSlot._batcher.checkAndUpdateTexture(batchableSpineSlot, texture)) {
+					if (texture !== batchableSpineSlot?.texture) {
+						if (!batchableSpineSlot?._batcher.checkAndUpdateTexture(batchableSpineSlot, texture)) {
 							return true;
 						}
 					}
@@ -105,7 +116,38 @@ export class SpinePipe implements RenderPipe<Spine> {
 		return false;
 	}
 
+	execute (spine: Spine) {
+		if (this.renderer.type === RendererType.CANVAS) {
+			const renderer = (this.renderer as CanvasRenderer);
+			const groupAlpha = ((spine.groupColorAlpha >>> 24) & 0xFF) / 255;
+			const contextSystem = renderer.canvasContext;
+			const context = contextSystem.activeContext;
+
+			context.save();
+
+			if (!this.canvasSkeletonRenderer) {
+				this.canvasSkeletonRenderer = new CanvasSkeletonRenderer(context as unknown as CanvasRenderingContext2D);
+				this.canvasSkeletonRenderer.triangleRendering = true;
+			}
+
+			contextSystem.setContextTransform(spine.groupTransform, (renderer._roundPixels | spine._roundPixels) === 1);
+
+			const oldAlpha = spine.skeleton.color.a;
+			spine.skeleton.color.a *= groupAlpha;
+			this.canvasSkeletonRenderer.draw(spine.skeleton);
+			spine.skeleton.color.a = oldAlpha;
+
+			context.restore();
+		}
+	}
+
 	addRenderable (spine: Spine, instructionSet: InstructionSet) {
+		if (this.renderer.type === RendererType.CANVAS) {
+			this.renderer.renderPipes.batch.break(instructionSet);
+			instructionSet.add(spine);
+			return;
+		}
+
 		const gpuSpine = this._getSpineData(spine);
 
 		const batcher = this.renderer.renderPipes.batch;
@@ -121,6 +163,8 @@ export class SpinePipe implements RenderPipe<Spine> {
 
 		for (let i = 0, n = drawOrder.length; i < n; i++) {
 			const slot = drawOrder[i];
+			if (!slot.bone.active) continue;
+
 			const attachment = slot.getAttachment();
 			const blendMode = spineBlendModeMap[slot.data.blendMode];
 			let skipRender = false;
@@ -147,11 +191,9 @@ export class SpinePipe implements RenderPipe<Spine> {
 			if (containerAttachment) {
 				const container = containerAttachment.container;
 
-				if (!skipRender) {
-					container.includeInBuild = true;
-					// See https://github.com/pixijs/pixijs/blob/b4c050a791fe65e979e467c9cba2bda0c01a1c35/src/scene/container/utils/collectAllRenderables.ts#L28
-					container.collectRenderables(instructionSet, this.renderer, null!);
-				}
+				container.includeInBuild = true;
+				// See https://github.com/pixijs/pixijs/blob/b4c050a791fe65e979e467c9cba2bda0c01a1c35/src/scene/container/utils/collectAllRenderables.ts#L28
+				container.collectRenderables(instructionSet, this.renderer, null!);
 
 				container.includeInBuild = false;
 			}
@@ -160,6 +202,8 @@ export class SpinePipe implements RenderPipe<Spine> {
 
 	updateRenderable (spine: Spine) {
 		const gpuSpine = this.gpuSpineData[spine.uid];
+
+		if (!gpuSpine) return;
 
 		spine._validateAndTransformAttachments();
 
@@ -170,15 +214,17 @@ export class SpinePipe implements RenderPipe<Spine> {
 
 		for (let i = 0, n = drawOrder.length; i < n; i++) {
 			const slot = drawOrder[i];
+			if (!slot.bone.active) continue;
+
 			const attachment = slot.getAttachment();
 
 			if (attachment instanceof RegionAttachment || attachment instanceof MeshAttachment) {
 				const cacheData = spine._getCachedData(slot, attachment);
 
 				if (!cacheData.skipRender) {
-					const batchableSpineSlot = gpuSpine.slotBatches[spine._getCachedData(slot, attachment).id];
-
-					batchableSpineSlot._batcher?.updateElement(batchableSpineSlot);
+					const batchableSpineSlot = gpuSpine.slotBatches[cacheData.id];
+					// we didn't figure out why batchableSpineSlot might be undefined: https://github.com/EsotericSoftware/spine-runtimes/issues/2991
+					batchableSpineSlot?._batcher?.updateElement(batchableSpineSlot);
 				}
 			}
 		}
@@ -192,6 +238,7 @@ export class SpinePipe implements RenderPipe<Spine> {
 	destroy () {
 		this.gpuSpineData = null as any;
 		this.renderer = null as any;
+		this.canvasSkeletonRenderer = null as any;
 	}
 
 	private _getSpineData (spine: Spine): GpuSpineDataElement {
